@@ -1,160 +1,122 @@
 # openarmx_teleop_vr
 
-这个目录是 OpenArmX 的 **VR 遥操作链路**，包含两个 ROS 2 包，组合后可实现：
+[English](README.md) | [技术详解 (CN)](REFERENCE_CN.md) | [Technical Reference (EN)](REFERENCE.md)
 
-`VR 手柄 UDP 数据 -> ROS 2 话题 -> 双臂关节控制命令`
+**版本**：`V6.1`
 
-![OpenArmX 普通夹爪 VR 遥操作演示](assets/openarmx_teleop_vr.gif)
+## 功能包套件简介
 
-> ⚠️ 推荐严格按“机器人底层 -> 桥接节点 -> 遥操作节点”的顺序启动，避免话题未就绪导致控制失败。
+`openarmx_teleop_vr` 是面向 **OpenArmX V6.1** 双臂机械臂平台的 VR 遥操作前端套件，包含 2 个独立的 C++ ROS 2 功能包，负责将 Pico VR 头显/手柄的 UDP 数据流安全接入并转换为机械臂基坐标系下的笛卡尔目标位姿与夹爪控制指令：
 
-## ✅ 前提条件
+| 功能包 | 可执行节点 | 职责定位 |
+| --- | --- | --- |
+| `openarmx_teleop_bridge_vr` | `openarmx_teleop_bridge_vr_node` | 纯 UDP 到 ROS 2 桥接节点（端口 `5100`），解析 Pico VR 文本协议并执行时钟单调性与数据有效性过滤 |
+| `openarmx_cartesian_vr_adapter` | `vr_cartesian_rt_mapper`（主力）、`cartesian_vr_adapter`（CSP 轨迹备选） | 零逆解位姿中转与安全适配节点：负责 Grip 离合、相对位姿锚定、软启动、防跳变锁存与 Trigger 夹爪映射 |
 
-在开始本包的 ROS 2 链路之前，请先在 VR 设备上安装好 VR 遥操作 App。  
-该 App 的 APK 来源仓库：
+> **架构说明**：本套件**不包含逆运动学（IK）求解器，也不向外计算或发布速度指令**。它仅负责将 VR 原始位姿安全转换为机械臂基坐标系下的 TCP 目标位姿（`target_pose` 或 `cartesian_reference`）；250 Hz 实时逆运动学、速度前馈估算与电机驱动均在 `openarmx_ros2/openarmx_controller` 内部完成。
 
-- `https://github.com/openarmx/openarmx_teleop_vr_apk.git`
+## 效果演示
 
-> ⚠️ 若 VR 设备未安装并正常运行该 App，桥接节点将无法收到有效的手柄 UDP 数据。
+**VR 双臂遥操作演示**
 
-## 🗂️ 目录结构
+<img src="./assets/openarmx_teleop_vr.gif" alt="OpenArmX VR 双臂遥操作演示" width="360" />
+
+**夹爪 / 末端控制演示**
+
+<img src="./assets/openarmx_hand.gif" alt="OpenArmX VR 夹爪控制演示" width="360" />
+
+## 端到端数据链路
 
 ```text
-openarmx_teleop_vr/
-├── assets/                         # 文档演示资源
-├── openarmx_teleop_bridge_vr/   # C++ 桥接包：UDP -> ROS 2 话题/TF
-├── openarmx_teleop_vr/          # Python 遥操作包：话题输入 -> IK -> 控制命令
-├── LICENSE                           # 许可证
-├── README_CN.md                      # 本简介（中文）
-└── README.md                         # 本简介（英文）
+Pico VR 头显 / APK（UDP 5100 端口，约 72–90 Hz）
+  │
+  ▼  openarmx_teleop_bridge_vr_node（纯解包过滤，零坐标变换）
+  │  /pico_{left,right}_controller/{pose, grip, trigger, ...}
+  ▼  vr_cartesian_rt_mapper  ◄── /{left,right}_cartesian_controller/current_pose
+  │  （Grip 离合 · 位姿锚定 · 0.30s 软启动 · 防遮挡跳变 · 原生节拍发送）
+  ├──► /{left,right}_cartesian_controller/target_pose  ──► openarmx_cartesian_controller（250 Hz 逆解 + RNEA）
+  └──► /{left,right}_gripper_controller/commands       ──► 解耦 J8 夹爪控制器
 ```
 
-## 📦 两个子包分别做什么
+## 核心特性
 
-1. `openarmx_teleop_bridge_vr`
-- 接收 VR/OpenXR 侧 UDP 数据（默认监听端口 `5100`）。
-- 发布手柄位姿、扳机、握把、速率等 ROS 2 话题（可选发布 TF）。
+- **高可靠 UDP 接入（`openarmx_teleop_bridge_vr`）**：解析相对/绝对手部位姿、头显位姿、摇杆轴/按键、模式与标定消息，自动拦截 `NaN`、零四元数及乱序重复数据包。
+- **Grip 离合与相对锚定（`vr_cartesian_rt_mapper`）**：仅在按住侧键 Grip（`>= 0.5`）时发布目标位姿；按下瞬间以机械臂实时 `current_pose` 为锚点叠加手柄相对位移与旋转，避免接管冲击。
+- **软启动与防遮挡瞬移保护**：每次闭合 Grip 触发 `0.30 s` 线性/SLERP 软启动；单帧手柄位移超过 `0.12 m` 或旋转超过 `0.60 rad` 时立即锁存停发，松开并重新按住 Grip 后恢复。
+- **保留原生 VR 节拍发布**：仅在收到新 VR 样本、软启动阶段或静止 25 Hz 心跳时发布 `target_pose`，确保下游控制器对目标位姿做微分求取速度前馈时无零阶保持失真。
+- **独立夹爪扳机直通**：将扳机 `trigger`（`0.0–1.0`）线性映射为 `0.0–0.04 m` 发往 `{left,right}_gripper_controller/commands`，不受 Grip 离合门控（使用 O6 灵巧手或裸法兰时可设 `gripper_enable:=false`）。
 
-2. `openarmx_teleop_vr`
-- 订阅桥接包发布的话题与 `/joint_states`。
-- 进行 IK 计算和约束处理。
-- 普通夹爪模式每侧发布 7 个机械臂关节和 1 个夹爪命令。
-- O6 模式每侧只发布 7 个机械臂关节命令，O6 手指由独立节点控制。
-- 发布双臂控制命令到：
-  - `/left_forward_position_controller/commands`
-  - `/right_forward_position_controller/commands`
+## 快速开始
 
-## 🚀 最短使用链路（建议顺序）
-
-1. 启动机器人底层（确保 `forward_position_controller` 可用）  
-2. 启动桥接节点  
-3. 启动 VR 遥操作节点
-
-> ✅ 三步全部启动后，再进行手柄操作更稳定。
-
-公共准备：
+### 1. 编译
 
 ```bash
-cd <你的工作空间>
-colcon build --packages-select openarmx_teleop_bridge_vr openarmx_teleop_vr
+source /opt/ros/humble/setup.bash
+colcon build --packages-select \
+  openarmx_teleop_bridge_vr \
+  openarmx_cartesian_vr_adapter \
+  --parallel-workers 2
 source install/setup.bash
 ```
 
-### 方式一：普通夹爪（默认模式）
+### 2. 启动底层控制栈（终端 1）
+
+以四合一（`unified`）或实时笛卡尔（`cartesian_rt`）模式启动控制栈（以仿真为例）：
 
 ```bash
-# 终端 1：启动官方普通夹爪双臂
-ros2 launch openarmx_bringup openarmx.bimanual.launch.py \
-  use_fake_hardware:=false \
-  control_mode:=mit \
-  robot_controller:=forward_position_controller
-
-# 终端 2：VR 桥接
-ros2 run openarmx_teleop_bridge_vr openarmx_teleop_bridge_vr_node
-
-# 终端 3：VR 遥操作；gripper 是默认控制模式
-ros2 launch openarmx_teleop_vr teleop_vr.launch.py \
-  controller_pose_mode:=gripper \
-  urdf_path:="$(ros2 pkg prefix openarmx_description)/share/openarmx_description/urdf/robot/openarmx_robot.urdf"
+ros2 launch openarmx_bringup openarmx.control_v2.launch.py \
+  use_fake_hardware:=true control_mode:=mit execution:=unified launch_rviz:=true
 ```
 
-普通夹爪模式每侧发布 7 个机械臂关节和 1 个夹爪命令，VR 扳机控制夹爪。
-
-### 方式二：O6 灵巧手模式
-
-![OpenArmX O6 灵巧手 VR 遥操作演示](assets/openarmx_hand.gif)
+### 3. 启动 VR 接收桥与实时映射节点（终端 2 & 3）
 
 ```bash
-# 终端 1：启动带 O6 的双臂，重力补偿默认关闭
-ros2 launch openarmx_hand_bringup openarmx.bimanual.o6.launch.py \
-  use_fake_hardware:=false \
-  control_mode:=mit \
-  robot_controller:=forward_position_controller
+# 终端 2：UDP 接收桥接（端口 5100）
+ros2 run openarmx_teleop_bridge_vr openarmx_teleop_bridge_vr_node \
+  --ros-args -p listen_port:=5100
 
-# 终端 2：VR 桥接
-ros2 run openarmx_teleop_bridge_vr openarmx_teleop_bridge_vr_node
-
-# 终端 3：VR 遥操作执行节点
-# 当前使用的 openarmx_arm_driver 库必须是 1.3.3 版本即以上
-ros2 launch openarmx_teleop_vr teleop_vr.launch.py \
-  controller_pose_mode:=hand
+# 终端 3：零逆解实时笛卡尔映射节点
+ros2 launch openarmx_cartesian_vr_adapter vr_cartesian_rt_mapper.launch.py \
+  arm_selection:=both
 ```
 
-O6 模式每侧只发布 7 个机械臂关节命令，不通过 VR 控制手指。多机器人运行时，
-三个进程应使用同一个 ROS 命名空间，详见子包文档。
+*（如通过 `openarmx_manager` 桌面端操作，在「VR 接收」页面点击启动即可自动联启上述两个节点。）*
 
-## 🔎 快速检查
+### 4. 备选 CSP 笛卡尔轨迹链路
 
-- 桥接输入是否正常：
-  - `ros2 topic echo /pico_left_controller/pose`
-  - `ros2 topic echo /pico_right_controller/pose`
-- 遥操作输出是否正常：
-  - `ros2 topic echo /left_forward_position_controller/commands`
-  - `ros2 topic echo /right_forward_position_controller/commands`
+使用基于 KDL 的 CSP 笛卡尔轨迹控制器（`openarmx_cartesian_trajectory_controller`）时：
 
-> ⚠️ 若输入有数据但输出无命令，优先检查机器人控制器和节点启动顺序。
+```bash
+ros2 launch openarmx_bringup openarmx.cartesian_vr.launch.py
+```
 
-## 🧩 关键依赖（摘要）
+## 关键参数一览
 
-- 桥接包：`rclcpp`、`geometry_msgs`、`tf2_ros`
-- 遥操作包：`rclpy`、`geometry_msgs`、`sensor_msgs`、`std_msgs`、`openarmx_hand_description`
-- 运行侧还需要 `openarmx_arm_driver`（详见子包文档）
+| 节点 | 参数名 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `openarmx_teleop_bridge_vr_node` | `listen_address` / `listen_port` | `"0.0.0.0"` / `5100` | UDP 绑定地址与监听端口 |
+| `openarmx_teleop_bridge_vr_node` | `stamp_mode` | `"receive"` | `"receive"`（宿主机 ROS 时间，静默 `> 2.0 s` 自动重置单调基线）或 `"source_ros"` |
+| `vr_cartesian_rt_mapper` | `arm_selection` | `"both"` | `"both"`、`"left"` 或 `"right"` |
+| `vr_cartesian_rt_mapper` | `grip_threshold` / `input_timeout_s` | `0.5` / `0.20 s` | Grip 离合阈值与 VR 输入新鲜度超时 |
+| `vr_cartesian_rt_mapper` | `soft_start_s` | `0.30 s` | 离合闭合后的软启动过渡时长 |
+| `vr_cartesian_rt_mapper` | `max_vr_jump_pos_m` / `max_vr_jump_rot_rad` | `0.12 m` / `0.60 rad` | 单帧防遮挡跳变保护阈值 |
+| `vr_cartesian_rt_mapper` | `gripper_enable` / `gripper_open_m` / `gripper_close_m` | `true` / `0.0` / `0.04` | 扳机映射夹爪开关及行程（单位 `m`） |
+| `vr_cartesian_rt_mapper` | `position_scale_xyz` | `[1.0, 1.0, 1.0]` | 三轴相对位移缩放系数 |
 
-## 📚 详细文档入口
+完整的 UDP 文本协议、时钟门控状态机、位姿映射公式、全部话题/参数清单与运行注意事项请参阅 [REFERENCE_CN.md](REFERENCE_CN.md)。
 
-- 桥接包中文说明：`openarmx_teleop_bridge_vr/README_CN.md`
-- 遥操作包中文说明：`openarmx_teleop_vr/README_CN.md`
-- 遥操作 launch 文件：`openarmx_teleop_vr/launch/teleop_vr.launch.py`
+---
 
-
-## 10. 许可证
-
-本作品采用知识共享 署名-非商业性使用-相同方式共享 4.0 国际许可协议（CC BY-NC-SA 4.0）进行许可。
-
-版权所有 (c) 2026 成都长数机器人有限公司 (Chengdu Changshu Robot Co., Ltd.)
-
-详情请参阅项目 LICENSE 文件或访问：<http://creativecommons.org/licenses/by-nc-sa/4.0/>
-
-## 11. 作者
-
-- **Zhang Li** (张力)
-- 公司：Chengdu Changshu Robot Co., Ltd. (成都长数机器人有限公司)
-- 网站：<https://openarmx.com/>
-
-## 12. 版本
-
-**当前版本**：3.0.0
-
-## 13. 联系我们
+## 📞 联系我们
 
 ### 成都长数机器人有限公司
-
 **Chengdu Changshu Robotics Co., Ltd.**
 
 | 联系方式 | 信息 |
 |---------|------|
-| 邮箱 | openarmrobot@gmail.com |
-| 电话/微信 | +86-17746530375 |
-| 官网 | <https://openarmx.com/> |
-| 地址 | 天津经济技术开发区西区新业八街11号华诚机械厂 |
-| 联系人 | 王先生 |
+| 📧 邮箱 | openarmrobot@gmail.com |
+| 📱 电话/微信 | +86-17746530375 |
+| 🌐 官网 | https://openarmx.com/ |
+| 🌐 文档 | http://docs.openarmx.com/ |
+| 📍 地址 | 天津市西青区・稻潮机器人体验基地（明日之城）・天津市人形机器人中心 |
+| 👤 联系人 | 王先生 |

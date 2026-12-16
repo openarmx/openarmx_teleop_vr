@@ -19,11 +19,13 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cctype>
 #include <cstring>
 #include <sstream>
 #include <string>
+#include <stdexcept>
 #include <thread>
 
 #include "geometry_msgs/msg/pose_stamped.hpp"
@@ -31,6 +33,7 @@
 #include "std_msgs/msg/float32_multi_array.hpp"
 #include "std_msgs/msg/bool.hpp"
 #include "std_msgs/msg/string.hpp"
+#include "std_msgs/msg/int64_multi_array.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "tf2_ros/transform_broadcaster.h"
 
@@ -70,6 +73,7 @@ struct PoseSample {
   bool button_pressed = false;
   std::string pose_source_mode{};
   int64_t timestamp_ns = 0;
+  int64_t receive_ros_ns = 0;
 };
 
 bool stringEqualsIgnoreCase(const std::string &a, const std::string &b) {
@@ -92,6 +96,17 @@ class PoseBridgeNode : public rclcpp::Node {
     listen_address_ = declare_parameter<std::string>("listen_address", "0.0.0.0");
     listen_port_ = declare_parameter<int>("listen_port", 5100);
     frame_id_ = declare_parameter<std::string>("frame_id", "pico_hmd");
+    // Pico timestamps are device steady-clock values, not ROS epoch timestamps.
+    rcl_interfaces::msg::ParameterDescriptor startup_only;
+    startup_only.read_only = true;
+    stamp_mode_ = declare_parameter<std::string>("stamp_mode", "receive", startup_only);
+    if (stamp_mode_ != "receive" && stamp_mode_ != "source_ros")
+      throw std::invalid_argument("stamp_mode must be receive or source_ros");
+    source_max_age_s_ = declare_parameter<double>("source_max_age_s", 0.25, startup_only);
+    if (!std::isfinite(source_max_age_s_) || source_max_age_s_ <= 0.)
+      throw std::invalid_argument("source_max_age_s must be finite and positive");
+    clock_publisher_ = create_publisher<std_msgs::msg::Int64MultiArray>(
+        "vr/packet_clock", rclcpp::QoS(1));
     child_frame_ids_[LEFT] =
         declare_parameter<std::string>("left_child_frame_id", "pico_left_controller");
     child_frame_ids_[RIGHT] =
@@ -157,9 +172,9 @@ class PoseBridgeNode : public rclcpp::Node {
 
     for (int i = 0; i < HAND_COUNT; ++i) {
       // 仅发布位姿（位置 + 四元数）、扳机，不再发布欧拉角 rpy
-      pose_publishers_[i] = create_publisher<geometry_msgs::msg::PoseStamped>(pose_topics_[i], 10);
+      pose_publishers_[i] = create_publisher<geometry_msgs::msg::PoseStamped>(pose_topics_[i], 1);
       absolute_pose_publishers_[i] =
-          create_publisher<geometry_msgs::msg::PoseStamped>(absolute_pose_topics_[i], 10);
+          create_publisher<geometry_msgs::msg::PoseStamped>(absolute_pose_topics_[i], 1);
       trigger_publishers_[i] =
           create_publisher<std_msgs::msg::Float32>(trigger_topics_[i], 10);
       absolute_trigger_publishers_[i] =
@@ -178,7 +193,7 @@ class PoseBridgeNode : public rclcpp::Node {
     }
 }
     head_pose_publisher_ =
-        create_publisher<geometry_msgs::msg::PoseStamped>(head_pose_topic_, 10);
+        create_publisher<geometry_msgs::msg::PoseStamped>(head_pose_topic_, 1);
     control_mode_publisher_ =
         create_publisher<std_msgs::msg::String>(control_mode_topic_, 10);
     calibrate_done_publisher_ =
@@ -264,11 +279,14 @@ class PoseBridgeNode : public rclcpp::Node {
 
       buffer[received] = '\0';
       PoseSample sample;
+      sample.receive_ros_ns = now().nanoseconds();
       if (!parseDatagram(std::string(buffer, received), sample)) {
         RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
                              "Failed to parse datagram: '%s'", buffer);
         continue;
       }
+      if (!acceptPoseClock(sample))
+        continue;
 
       // 调试：显示原始接收到的位置数据（每 60 帧一次）
       static int raw_frame_count = 0;
@@ -468,21 +486,40 @@ class PoseBridgeNode : public rclcpp::Node {
     out_sample.button_x = (button_x_int != 0);
     out_sample.button_y = (button_y_int != 0);
 
-    double temp_value;
-    if (!(iss >> temp_value)) {
+    std::string rate_or_ts_token;
+    if (!(iss >> rate_or_ts_token)) {
       out_sample.rate = 0.1;
       out_sample.timestamp_ns = 0;
-    } else if (temp_value == 0.1 || temp_value == 1.0) {
-      out_sample.rate = temp_value;
-      if (!(iss >> out_sample.timestamp_ns)) {
-        out_sample.timestamp_ns = 0;
-      }
     } else {
-      out_sample.rate = 0.1;
-      out_sample.timestamp_ns = static_cast<int64_t>(temp_value);
-      RCLCPP_WARN(
-          get_logger(), "Invalid rate value detected: %.2f, resetting to 0.1",
-          temp_value);
+      bool parsed_rate = false;
+      try {
+        std::size_t pos = 0;
+        const double val = std::stod(rate_or_ts_token, &pos);
+        if (pos == rate_or_ts_token.size() &&
+            (std::abs(val - 0.1) < 1e-6 || std::abs(val - 1.0) < 1e-6)) {
+          out_sample.rate = (val > 0.5) ? 1.0 : 0.1;
+          parsed_rate = true;
+        }
+      } catch (const std::exception &) {
+      }
+      if (parsed_rate) {
+        if (!(iss >> out_sample.timestamp_ns)) {
+          out_sample.timestamp_ns = 0;
+        }
+      } else {
+        out_sample.rate = 0.1;
+        try {
+          // Parse 64-bit integer directly so epoch nanosecond timestamps do not
+          // lose low-order bits via double conversion (> 2^53).
+          out_sample.timestamp_ns = std::stoll(rate_or_ts_token);
+        } catch (const std::exception &) {
+          out_sample.timestamp_ns = 0;
+        }
+        RCLCPP_WARN(
+            get_logger(),
+            "Invalid rate token '%s', treating as timestamp and defaulting rate to 0.1",
+            rate_or_ts_token.c_str());
+      }
     }
 
     return true;
@@ -507,9 +544,60 @@ class PoseBridgeNode : public rclcpp::Node {
     return true;
   }
 
+  bool acceptPoseClock(const PoseSample &sample) {
+    if (sample.kind != RELATIVE_HAND && sample.kind != ABSOLUTE_HAND && sample.kind != HEAD)
+      return true;
+    const size_t stream = sample.kind == HEAD ? 4 :
+        (sample.kind == ABSOLUTE_HAND ? 2 : 0) + sample.hand;
+    bool accepted = sample.timestamp_ns >= 0;
+    double norm2 = 0.;
+    for (double x : sample.position) accepted = accepted && std::isfinite(x);
+    for (double x : sample.orientation) {
+      accepted = accepted && std::isfinite(x);
+      norm2 += x * x;
+    }
+    accepted = accepted && norm2 > 1e-12 && std::isfinite(norm2);
+    const int64_t steady_now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (sample.timestamp_ns > 0 && last_source_ns_[stream] > 0 &&
+        sample.timestamp_ns <= last_source_ns_[stream]) {
+      const double silent_s = last_accepted_steady_ns_[stream] > 0
+          ? static_cast<double>(steady_now_ns - last_accepted_steady_ns_[stream]) * 1e-9
+          : 0.0;
+      if (stamp_mode_ == "receive" && silent_s > 2.0) {
+        RCLCPP_WARN(get_logger(),
+            "Device clock reset detected on stream %zu after %.2f s silence; resetting monotonicity baseline.",
+            stream, silent_s);
+        last_source_ns_[stream] = 0;
+      } else {
+        accepted = false;
+      }
+    }
+    if (stamp_mode_ == "source_ros") {
+      const double age = (static_cast<double>(sample.receive_ros_ns) -
+          static_cast<double>(sample.timestamp_ns)) * 1e-9;
+      accepted = accepted && sample.timestamp_ns > 0 && age >= -0.02 &&
+          age <= source_max_age_s_;
+    }
+    if (accepted) {
+      last_accepted_steady_ns_[stream] = steady_now_ns;
+      if (sample.timestamp_ns > 0) last_source_ns_[stream] = sample.timestamp_ns;
+    }
+    if (!accepted) ++clock_rejections_[stream];
+    std_msgs::msg::Int64MultiArray diagnostic;
+    diagnostic.data = {1, static_cast<int64_t>(stream), sample.timestamp_ns,
+        sample.receive_ros_ns, accepted ? 1 : 0, clock_rejections_[stream]};
+    clock_publisher_->publish(diagnostic);
+    if (!accepted)
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+          "Rejected pose: invalid value, source time reordered/reset, or source_ros age invalid. "
+          "After device clock reset, release Grip and restart the bridge.");
+    return accepted;
+  }
+
   geometry_msgs::msg::PoseStamped makePoseMessage(const PoseSample &sample) const {
-    const rclcpp::Time stamp =
-        sample.timestamp_ns > 0 ? rclcpp::Time(sample.timestamp_ns) : now();
+    const rclcpp::Time stamp(stamp_mode_ == "source_ros" ? sample.timestamp_ns :
+        sample.receive_ros_ns, get_clock()->get_clock_type());
 
     auto pose_msg = geometry_msgs::msg::PoseStamped();
     pose_msg.header.stamp = stamp;
@@ -675,6 +763,12 @@ class PoseBridgeNode : public rclcpp::Node {
   std::string listen_address_;
   int listen_port_{5100};
   std::string frame_id_;
+  std::string stamp_mode_;
+  double source_max_age_s_{0.25};
+  std::array<int64_t, 5> last_source_ns_{};
+  std::array<int64_t, 5> last_accepted_steady_ns_{};
+  std::array<int64_t, 5> clock_rejections_{};
+  rclcpp::Publisher<std_msgs::msg::Int64MultiArray>::SharedPtr clock_publisher_;
   std::array<std::string, HAND_COUNT> child_frame_ids_;
   std::array<std::string, HAND_COUNT> pose_topics_;
   std::array<std::string, HAND_COUNT> absolute_pose_topics_;

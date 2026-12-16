@@ -1,158 +1,122 @@
 # openarmx_teleop_vr
 
-This directory is the OpenArmX **VR teleoperation pipeline**. It contains two ROS 2 packages that together provide:
+[中文版](README_CN.md) | [Technical Reference (EN)](REFERENCE.md) | [技术详解 (CN)](REFERENCE_CN.md)
 
-`VR controller UDP data -> ROS 2 topics -> dual-arm joint control commands`
+**Version**: `V6.1`
 
-![OpenArmX standard-gripper VR teleoperation demo](assets/openarmx_teleop_vr.gif)
+## Package Suite Overview
 
-> ⚠️ It is strongly recommended to start in this order: "robot base -> bridge node -> teleop node". This avoids failures caused by unavailable topics.
+`openarmx_teleop_vr` is the VR teleoperation frontend suite for the **OpenArmX V6.1** bimanual manipulator platform. It contains two modular C++ ROS 2 packages that bridge Pico VR headset/controller UDP streams into safe, robot-base-frame Cartesian targets and gripper commands:
 
-## ✅ Prerequisite
+| Package | Executable(s) | Role |
+| --- | --- | --- |
+| `openarmx_teleop_bridge_vr` | `openarmx_teleop_bridge_vr_node` | Pure UDP-to-ROS 2 bridge (port `5100`) parsing Pico VR datagrams with clock monotonicity and validity filtering |
+| `openarmx_cartesian_vr_adapter` | `vr_cartesian_rt_mapper` (primary), `cartesian_vr_adapter` (CSP trajectory) | Zero-IK pose translation & safety relay: Grip clutch, anchor relative mapping, soft-start blending, VR jump guard, and Trigger gripper relay |
 
-Before running this ROS 2 teleoperation pipeline, install the VR teleoperation app on your VR device first.  
-APK repository:
+> **Architecture Note**: This suite performs **no inverse kinematics (IK)** and publishes **no velocity commands**. It translates raw VR controller poses into safe robot-base-frame TCP targets (`target_pose` or `cartesian_reference`); all 250 Hz inverse kinematics, velocity feedforward estimation, and actuator control execute in-process inside `openarmx_ros2/openarmx_controller`.
 
-- `https://github.com/openarmx/openarmx_teleop_vr_apk.git`
+## Demo
 
-> ⚠️ If this app is not installed and running properly on the VR device, the bridge node cannot receive valid controller UDP data.
+**VR Bimanual Teleoperation**
 
-## 🗂️ Directory Structure
+<img src="./assets/openarmx_teleop_vr.gif" alt="OpenArmX VR teleoperation demo" width="360" />
+
+**Gripper / Dexterous Control**
+
+<img src="./assets/openarmx_hand.gif" alt="OpenArmX VR gripper demo" width="360" />
+
+## End-to-End Signal Flow
 
 ```text
-openarmx_teleop_vr/
-├── assets/                         # Documentation media
-├── openarmx_teleop_bridge_vr/   # C++ bridge package: UDP -> ROS 2 topics/TF
-├── openarmx_teleop_vr/          # Python teleop package: topic input -> IK -> control commands
-├── LICENSE
-├── README_CN.md                      # This overview (Chinese)
-└── README.md                         # This overview (English)
+Pico VR Headset / APK (UDP port 5100, ~72–90 Hz)
+  │
+  ▼  openarmx_teleop_bridge_vr_node
+  │  /pico_{left,right}_controller/{pose, grip, trigger, ...}
+  ▼  vr_cartesian_rt_mapper  ◄── /{left,right}_cartesian_controller/current_pose
+  │  (Grip clutch · anchor · 0.30s soft-start · jump guard · native cadence)
+  ├──► /{left,right}_cartesian_controller/target_pose  ──► openarmx_cartesian_controller (250 Hz IK + RNEA)
+  └──► /{left,right}_gripper_controller/commands       ──► decoupled J8 gripper controller
 ```
 
-## 📦 What Each Subpackage Does
+## Key Capabilities
 
-1. `openarmx_teleop_bridge_vr`
-- Receives UDP data from VR/OpenXR side (default listen port: `5100`).
-- Publishes ROS 2 topics for controller pose, trigger, grip, rate, etc. (optional TF publishing).
+- **Reliable UDP Ingestion (`openarmx_teleop_bridge_vr`)**: Parses relative/absolute hand poses, head pose, joystick axes/clicks, and mode/calibration messages over IPv4 UDP while filtering NaN values, invalid quaternions, and out-of-order timestamps.
+- **Grip Clutch & Anchor Relative Mapping (`vr_cartesian_rt_mapper`)**: Arm targets are published only while Grip is held (`>= 0.5`), anchoring at the live `current_pose` on engagement so the manipulator follows relative hand motion without abrupt jumps.
+- **Soft-Start & Anti-Teleport Jump Guard**: Applies a `0.30 s` linear/SLERP ramp on every Grip engagement and latches to a safe hold if single-frame VR displacement exceeds `0.12 m` or `0.60 rad` (cleared by releasing and re-pressing Grip).
+- **Cadence-Preserving Streaming**: Publishes `target_pose` on each new VR sample (plus soft-start ramp and 25 Hz stationary heartbeat) so downstream velocity feedforward differentiation remains clean.
+- **Decoupled Gripper Trigger Relay**: Maps Trigger (`0.0–1.0`) linearly to `0.0–0.04 m` on `{left,right}_gripper_controller/commands` independently of Grip clutch (set `gripper_enable:=false` when using O6 hands or bare flanges).
 
-2. `openarmx_teleop_vr`
-- Subscribes to bridge topics and `/joint_states`.
-- Performs IK computation and constraint handling.
-- In gripper mode, publishes seven arm joints plus one gripper command per side.
-- In O6 mode, publishes only seven arm joints per side; separate nodes control O6 fingers.
-- Publishes dual-arm control commands to:
-  - `/left_forward_position_controller/commands`
-  - `/right_forward_position_controller/commands`
+## Quick Start
 
-## 🚀 Shortest Usage Flow (Recommended Order)
-
-1. Start robot base services (ensure `forward_position_controller` is available)  
-2. Start bridge node  
-3. Start VR teleoperation node
-
-> ✅ Teleoperation is more stable after all three steps are fully running.
-
-Common preparation:
+### 1. Build
 
 ```bash
-cd <your_workspace>
-colcon build --packages-select openarmx_teleop_bridge_vr openarmx_teleop_vr
+source /opt/ros/humble/setup.bash
+colcon build --packages-select \
+  openarmx_teleop_bridge_vr \
+  openarmx_cartesian_vr_adapter \
+  --parallel-workers 2
 source install/setup.bash
 ```
 
-### Option 1: Standard Grippers (Default)
+### 2. Launch Control Stack (Terminal 1)
+
+Start OpenArmX in `unified` (4-in-1) or `cartesian_rt` mode (example using fake hardware):
 
 ```bash
-# Terminal 1: start the upstream bimanual robot with standard grippers
-ros2 launch openarmx_bringup openarmx.bimanual.launch.py \
-  use_fake_hardware:=false \
-  control_mode:=mit \
-  robot_controller:=forward_position_controller
-
-# Terminal 2: VR bridge
-ros2 run openarmx_teleop_bridge_vr openarmx_teleop_bridge_vr_node
-
-# Terminal 3: VR teleop; gripper is the default control mode
-ros2 launch openarmx_teleop_vr teleop_vr.launch.py \
-  controller_pose_mode:=gripper \
-  urdf_path:="$(ros2 pkg prefix openarmx_description)/share/openarmx_description/urdf/robot/openarmx_robot.urdf"
+ros2 launch openarmx_bringup openarmx.control_v2.launch.py \
+  use_fake_hardware:=true control_mode:=mit execution:=unified launch_rviz:=true
 ```
 
-Standard-gripper mode publishes seven arm joints plus one gripper command per side. VR
-triggers control the grippers.
-
-### Option 2: O6 Dexterous Hands
-
-![OpenArmX O6 dexterous-hand VR teleoperation demo](assets/openarmx_hand.gif)
+### 3. Launch VR Bridge & RT Mapper (Terminals 2 & 3)
 
 ```bash
-# Terminal 1: start the bimanual robot with O6 hands; gravity compensation is off by default
-ros2 launch openarmx_hand_bringup openarmx.bimanual.o6.launch.py \
-  use_fake_hardware:=false \
-  control_mode:=mit \
-  robot_controller:=forward_position_controller
+# Terminal 2: UDP receiver (port 5100)
+ros2 run openarmx_teleop_bridge_vr openarmx_teleop_bridge_vr_node \
+  --ros-args -p listen_port:=5100
 
-# Terminal 2: VR bridge
-ros2 run openarmx_teleop_bridge_vr openarmx_teleop_bridge_vr_node
-
-# Terminal 3: VR teleoperation execution node
-ros2 launch openarmx_teleop_vr teleop_vr.launch.py \
-  controller_pose_mode:=hand
+# Terminal 3: Zero-IK RT Cartesian mapper
+ros2 launch openarmx_cartesian_vr_adapter vr_cartesian_rt_mapper.launch.py \
+  arm_selection:=both
 ```
 
-O6 mode publishes only seven arm joints per side and VR does not control O6 finger joints.
-For multiple robots, all three processes must use the same ROS namespace; see the
-package-specific documentation.
+*(Alternatively, `openarmx_manager` launches both `openarmx_teleop_bridge_vr_node` and `vr_cartesian_rt_mapper` automatically from the VR Receiver page.)*
 
-## 🔎 Quick Checks
+### 4. Alternative CSP Trajectory Pipeline
 
-- Check bridge input:
-  - `ros2 topic echo /pico_left_controller/pose`
-  - `ros2 topic echo /pico_right_controller/pose`
-- Check teleop output:
-  - `ros2 topic echo /left_forward_position_controller/commands`
-  - `ros2 topic echo /right_forward_position_controller/commands`
+When using KDL CSP Cartesian trajectory control (`openarmx_cartesian_trajectory_controller`):
 
-> ⚠️ If input topics have data but output commands are missing, first check robot controller status and node startup order.
+```bash
+ros2 launch openarmx_bringup openarmx.cartesian_vr.launch.py
+```
 
-## 🧩 Key Dependencies (Summary)
+## Key Parameters Summary
 
-- Bridge package: `rclcpp`, `geometry_msgs`, `tf2_ros`
-- Teleop package: `rclpy`, `geometry_msgs`, `sensor_msgs`, `std_msgs`, `openarmx_hand_description`
-- Runtime also requires `openarmx_arm_driver` (see subpackage docs)
+| Node | Parameter | Default | Description |
+| --- | --- | --- | --- |
+| `openarmx_teleop_bridge_vr_node` | `listen_address` / `listen_port` | `"0.0.0.0"` / `5100` | UDP bind address and port |
+| `openarmx_teleop_bridge_vr_node` | `stamp_mode` | `"receive"` | `"receive"` (host ROS time, auto-resets after `> 2.0 s` silence) or `"source_ros"` |
+| `vr_cartesian_rt_mapper` | `arm_selection` | `"both"` | `"both"`, `"left"`, or `"right"` |
+| `vr_cartesian_rt_mapper` | `grip_threshold` / `input_timeout_s` | `0.5` / `0.20 s` | Clutch threshold and VR input freshness timeout |
+| `vr_cartesian_rt_mapper` | `soft_start_s` | `0.30 s` | Engagement ramp duration |
+| `vr_cartesian_rt_mapper` | `max_vr_jump_pos_m` / `max_vr_jump_rot_rad` | `0.12 m` / `0.60 rad` | Single-frame teleport jump guard thresholds |
+| `vr_cartesian_rt_mapper` | `gripper_enable` / `gripper_open_m` / `gripper_close_m` | `true` / `0.0` / `0.04` | Trigger-to-gripper range (`m`) |
+| `vr_cartesian_rt_mapper` | `position_scale_xyz` | `[1.0, 1.0, 1.0]` | Per-axis relative translation scale |
 
-## 📚 Detailed Documentation Entry Points
+For the complete UDP wire protocol, clock-gating state machine, pose transformation equations, full topic/parameter tables, and operational notes, see [REFERENCE.md](REFERENCE.md).
 
-- Bridge package CN doc: `openarmx_teleop_bridge_vr/README_CN.md`
-- Teleop package CN doc: `openarmx_teleop_vr/README_CN.md`
-- Teleop launch file: `openarmx_teleop_vr/launch/teleop_vr.launch.py`
+---
 
-## 10. License
+## 📞 Contact Us
 
-This work is licensed under the Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International License (CC BY-NC-SA 4.0).
-
-Copyright (c) 2026 Chengdu Changshu Robot Co., Ltd.
-
-For details, see the project LICENSE file or visit: <http://creativecommons.org/licenses/by-nc-sa/4.0/>
-
-## 11. Author
-
-- **Zhang Li**
-- Company: Chengdu Changshu Robot Co., Ltd.
-- Website: <https://openarmx.com/>
-
-## 12. Version
-
-**Current version**: 3.0.0
-
-## 13. Contact Us
-
-### Chengdu Changshu Robot Co., Ltd.
+### Chengdu Changshu Robotics Co., Ltd.
+**成都长数机器人有限公司**
 
 | Contact | Information |
 |---------|-------------|
-| Email | openarmrobot@gmail.com |
-| Phone / WeChat | +86-17746530375 |
-| Website | <https://openarmx.com/> |
-| Address | Huacheng Machinery Factory, No. 11 Xinye 8th Street, West Zone, Tianjin Economic-Technological Development Area |
-| Contact Person | Mr. Wang |
+| 📧 Email | openarmrobot@gmail.com |
+| 📱 Phone / WeChat | +86-17746530375 |
+| 🌐 Website | https://openarmx.com/ |
+| 🌐 Documentation | http://docs.openarmx.com/ |
+| 📍 Address | Daochao Robotics Experience Base (Tomorrow City), Tianjin Humanoid Robot Center, Xiqing District, Tianjin, China |
+| 👤 Contact | Mr. Wang |
