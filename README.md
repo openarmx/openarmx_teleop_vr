@@ -114,7 +114,7 @@ For the complete UDP wire protocol, clock-gating state machine, pose transformat
 
 | Contact | Information |
 |---------|-------------|
-| 📧 Email | openarmrobot@gmail.com |
+| 📧 Email | wangxunyue1@163.com |
 | 📱 Phone / WeChat | +86-17746530375 |
 | 🌐 Website | https://openarmx.com/ |
 | 🌐 Documentation | http://docs.openarmx.com/ |

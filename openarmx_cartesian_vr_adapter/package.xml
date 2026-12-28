@@ -4,7 +4,7 @@
   <name>openarmx_cartesian_vr_adapter</name>
   <version>0.1.0</version>
   <description>Convert OpenArmX VR pose input to Cartesian trajectory controller references.</description>
-  <maintainer email="openarmrobot@gmail.com">OpenArmX</maintainer>
+  <maintainer email="wangxunyue1@163.com">OpenArmX</maintainer>
   <license>CC-BY-NC-SA-4.0</license>
 
   <buildtool_depend>ament_cmake</buildtool_depend>
