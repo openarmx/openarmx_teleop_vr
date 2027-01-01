@@ -14,6 +14,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <std_msgs/msg/float32.hpp>
 #include <std_msgs/msg/float64_multi_array.hpp>
+#include <std_msgs/msg/string.hpp>
 
 namespace {
 
@@ -184,6 +185,42 @@ class VrCartesianRtMapper final : public rclcpp::Node {
         gripper_pubs_[side] = create_publisher<std_msgs::msg::Float64MultiArray>(
             name + "_" + gripper_topic_suffix_, 1);
       }
+
+      safety_alert_subs_[side] = create_subscription<std_msgs::msg::String>(
+          "openarmx_" + name + "_hardware_params/safety_alert",
+          rclcpp::QoS(1).reliable().transient_local(),
+          [this, side, name](const std_msgs::msg::String::SharedPtr msg) {
+            if (!msg) return;
+            const std::string &d = msg->data;
+            const bool paused =
+                d.rfind("MOTION_PAUSED", 0) == 0 ||
+                d.rfind("FAULT_LATCHED", 0) == 0 ||
+                d.rfind("MOTOR_HEALTH_FAULT", 0) == 0 ||
+                d.find("rearm=IN_PROGRESS") != std::string::npos;
+            if (paused) {
+              if (!hw_paused_[side]) {
+                RCLCPP_WARN(
+                    get_logger(),
+                    "Hardware pause/rearm detected on %s arm; disengaging VR clutch and requiring Grip release after unlock",
+                    name.c_str());
+              }
+              hw_paused_[side] = true;
+              engaged_[side] = false;
+              jump_latched_[side] = false;
+              require_grip_release_[side] = true;
+            } else if (d.rfind("OK", 0) == 0 && hw_paused_[side]) {
+              hw_paused_[side] = false;
+              engaged_[side] = false;
+              jump_latched_[side] = false;
+              require_grip_release_[side] = true;
+              // Require a fresh current_pose received AFTER unlock before re-anchoring.
+              min_robot_pose_seq_after_unlock_[side] = robot_pose_[side].seq;
+              RCLCPP_INFO(
+                  get_logger(),
+                  "Hardware unlocked on %s arm; release and re-press VR Grip to re-anchor from fresh current_pose",
+                  name.c_str());
+            }
+          });
     }
 
     timer_ = create_wall_timer(
@@ -246,11 +283,38 @@ class VrCartesianRtMapper final : public rclcpp::Node {
       const bool grip_active =
           (now - grip_arrival_[side]) <= input_timeout_s_ && grip_[side] >= grip_threshold_;
       const bool robot_fresh =
-          robot_pose_[side].valid && (now - robot_pose_[side].arrival) <= 0.5;
+          robot_pose_[side].valid && (now - robot_pose_[side].arrival) <= 0.5 &&
+          robot_pose_[side].seq > min_robot_pose_seq_after_unlock_[side];
+
+      if (hw_paused_[side]) {
+        engaged_[side] = false;
+        jump_latched_[side] = false;
+        require_grip_release_[side] = true;
+        if (grip_active) {
+          RCLCPP_WARN_THROTTLE(
+              get_logger(), *get_clock(), 2000,
+              "VR Grip ignored on %s side while hardware is paused/rearming",
+              side == 0 ? "left" : "right");
+        }
+        continue;
+      }
 
       if (!vr_fresh || !grip_active) {
         engaged_[side] = false;
         jump_latched_[side] = false;
+        if (!grip_active) {
+          require_grip_release_[side] = false;
+        }
+        continue;
+      }
+
+      if (require_grip_release_[side]) {
+        engaged_[side] = false;
+        jump_latched_[side] = false;
+        RCLCPP_WARN_THROTTLE(
+            get_logger(), *get_clock(), 2000,
+            "Hardware unlocked on %s side: release and re-press VR Grip to re-anchor from fresh current_pose",
+            side == 0 ? "left" : "right");
         continue;
       }
 
@@ -365,6 +429,9 @@ class VrCartesianRtMapper final : public rclcpp::Node {
                                                      Eigen::Isometry3d::Identity()};
   std::array<bool, 2> engaged_{false, false};
   std::array<bool, 2> jump_latched_{false, false};
+  std::array<bool, 2> hw_paused_{false, false};
+  std::array<bool, 2> require_grip_release_{false, false};
+  std::array<uint64_t, 2> min_robot_pose_seq_after_unlock_{0, 0};
   std::array<uint64_t, 2> last_vr_seq_{0, 0};
   std::array<double, 2> session_start_time_{0.0, 0.0};
   std::array<double, 2> last_target_pub_time_{0.0, 0.0};
@@ -377,6 +444,7 @@ class VrCartesianRtMapper final : public rclcpp::Node {
   std::array<rclcpp::Subscription<Pose>::SharedPtr, 2> robot_pose_subs_;
   std::array<rclcpp::Subscription<std_msgs::msg::Float32>::SharedPtr, 2> grip_subs_;
   std::array<rclcpp::Subscription<std_msgs::msg::Float32>::SharedPtr, 2> trigger_subs_;
+  std::array<rclcpp::Subscription<std_msgs::msg::String>::SharedPtr, 2> safety_alert_subs_;
   std::array<rclcpp::Publisher<Pose>::SharedPtr, 2> target_pubs_;
   std::array<rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr, 2> gripper_pubs_;
   rclcpp::TimerBase::SharedPtr timer_;
