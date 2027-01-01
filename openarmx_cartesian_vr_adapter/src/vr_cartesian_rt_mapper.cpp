@@ -167,6 +167,10 @@ class VrCartesianRtMapper final : public rclcpp::Node {
             if (std::isfinite(msg->data)) {
               grip_[side] = std::clamp(static_cast<double>(msg->data), 0.0, 1.0);
               grip_arrival_[side] = steady_seconds();
+              // Only an explicit low sample received after unlock can release the interlock.
+              if (!hw_paused_[side] && grip_[side] < grip_threshold_) {
+                require_grip_release_[side] = false;
+              }
             }
           });
 
@@ -302,9 +306,6 @@ class VrCartesianRtMapper final : public rclcpp::Node {
       if (!vr_fresh || !grip_active) {
         engaged_[side] = false;
         jump_latched_[side] = false;
-        if (!grip_active) {
-          require_grip_release_[side] = false;
-        }
         continue;
       }
 
